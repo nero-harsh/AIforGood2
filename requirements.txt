@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+pandas
+scikit-learn
+python-dateutil
+mangum
+boto3
+python-dotenv
+twilio
+python-multipart

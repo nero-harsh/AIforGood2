@@ -1,0 +1,17 @@
+{
+  "auc": 0.9986,
+  "precision_inactive": 0.918,
+  "recall_inactive": 0.993,
+  "confusion_matrix": [
+    [
+      741,
+      12
+    ],
+    [
+      1,
+      134
+    ]
+  ],
+  "train_size": 3548,
+  "test_size": 888
+}

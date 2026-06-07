@@ -1,0 +1,24 @@
+{
+  "num_features": [
+    "total_calls_n",
+    "calls_to_donations_ratio_n",
+    "donations_till_date_n",
+    "days_since_last_donation",
+    "days_since_registration",
+    "cycle_of_donations_n"
+  ],
+  "cat_features": [
+    "role",
+    "eligibility_status"
+  ],
+  "feature_cols": [
+    "total_calls_n",
+    "calls_to_donations_ratio_n",
+    "donations_till_date_n",
+    "days_since_last_donation",
+    "days_since_registration",
+    "cycle_of_donations_n",
+    "role",
+    "eligibility_status"
+  ]
+}

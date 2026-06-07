@@ -50,6 +50,8 @@ def main():
     create(f'{prefix}-cost-events', pk='need_id', sk='ts')
     create(f'{prefix}-llm-cache',   pk='cache_key', ttl_attr='ttl')
     create(f'{prefix}-centers',     pk='center_id')
+    create(f'{prefix}-churn-scores', pk='user_id')
+    create(f'{prefix}-donor-profile', pk='donor_id')
     print('Done.')
 
 

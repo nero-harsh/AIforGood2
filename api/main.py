@@ -64,6 +64,19 @@ _uvicorn_access.addFilter(_SuppressPollFilter())
 app = FastAPI(title='Saarathi API', version='1.0')
 
 
+@app.middleware('http')
+async def _strip_api_prefix(request: Request, call_next):
+    """The built frontend prefixes API calls with /api (matching the Vite dev
+    proxy). In production there is no proxy, so strip the prefix here and let the
+    request hit the root-mounted routes instead of the SPA catch-all."""
+    path = request.scope.get('path', '')
+    if path == '/api' or path.startswith('/api/'):
+        new_path = path[4:] or '/'
+        request.scope['path'] = new_path
+        request.scope['raw_path'] = new_path.encode()
+    return await call_next(request)
+
+
 @app.on_event('startup')
 def _seed_consent_on_live():
     """Grant consent for all bridge donors when running in live channel mode.
@@ -140,25 +153,32 @@ def get_match(bridge_id: str, top_n: int = 5):
     return {'bridge_id': bridge_id, 'bridge_blood_group': bridge_bg, 'matched': donors}
 
 
+def _enrich_need(need: dict) -> dict:
+    if not need:
+        return need
+    st = need.get('state')
+    need['state_label'] = STATE_LABELS.get(st, st)
+    # Extract the timestamp when the donor responded (transition to REPLY_PARSED)
+    resp_ev = next((ev for ev in need.get('history', []) if ev.get('to') == 'REPLY_PARSED'), None)
+    if resp_ev:
+        need['responded_at'] = resp_ev['ts']
+    return need
+
+
 # ── Needs board ───────────────────────────────────────────────────────────────
 
 @app.get('/needs')
 def list_needs(state: str = None):
     store = _get_store()
     needs = store.list_needs(state=state)
-    for n in needs:
-        st = n.get('state')
-        n['state_label'] = STATE_LABELS.get(st, st)
-    return needs
+    return [_enrich_need(n) for n in needs]
 
 
 @app.get('/triage')
 def list_triage():
     store = _get_store()
     needs = store.list_needs(state='NEEDS_TRIAGE')
-    for n in needs:
-        n['state_label'] = 'Needs Triage'
-    return needs
+    return [_enrich_need(n) for n in needs]
 
 
 @app.get('/needs/{need_id}')
@@ -166,7 +186,7 @@ def get_need(need_id: str):
     need = _get_store().get_need(need_id)
     if need is None:
         raise HTTPException(404, f'Need {need_id} not found')
-    need['state_label'] = STATE_LABELS.get(need['state'], need['state'])
+    need = _enrich_need(need)
     need['messages'] = _get_store().list_messages(need_id)
     return need
 
@@ -218,7 +238,7 @@ def _advance(need_id: str, trigger: str, payload: dict = None):
         state, actions = advance(need_id, trigger, payload or {}, df, store)
         _execute_actions(actions)
         need = store.get_need(need_id)
-        return {'need_id': need_id, 'state': state, 'actions': actions, 'need': need}
+        return {'need_id': need_id, 'state': state, 'actions': actions, 'need': _enrich_need(need)}
     except ValueError as e:
         raise HTTPException(404, str(e))
     except Exception as e:

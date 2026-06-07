@@ -24,6 +24,11 @@ _YES  = re.compile(
     r'karutha|tama|aw\b|done|theek hai|zaroor|bilkul)\b', re.I)
 # "available in/after/within/next …" signals a future time → LATER, not YES
 _AVAIL_LATER = re.compile(r'\bavailable\s+(?:in|after|within|next)\b', re.I)
+# Negation words that flip an apparent YES into something L1/L2 must judge.
+# e.g. "yes, I will not come" / "ok but won't be able to" / "sure but cannot"
+_NEGATION = re.compile(
+    r"\b(not|won'?t|will not|cannot|can'?t|wont|no longer|never|nahi|nai)\b", re.I
+)
 _NO   = re.compile(
     r'\b(no\b|nahi|nai|nope|cannot|cant|won\'t|na\b|vaddhu|illu|sorry|no thanks|'
     r'nako|naa\b|impossible)\b', re.I)
@@ -143,7 +148,9 @@ def parse_reply(raw_text: str, donor_id: str, lang: str, store) -> ParseResult:
     intent = conf = None
     if _AVAIL_LATER.search(text):       # "available in/after/next X" → LATER, not YES
         intent, conf = 'LATER', 0.90
-    elif _YES.search(text):
+    elif _YES.search(text) and not _NEGATION.search(text):
+        # Only commit YES at L0 if there's no negation in the same message.
+        # "yes, I will not come" has both → pass to L1/L2 to judge the nuance.
         intent, conf = 'YES', 0.95
     elif _NO.search(text):
         intent, conf = 'NO', 0.95

@@ -6,6 +6,9 @@ import json
 import os
 import sqlite3
 from datetime import datetime
+import boto3
+from boto3.dynamodb.conditions import Key, Attr
+from decimal import Decimal
 
 STORE_BACKEND = os.environ.get('STORE_BACKEND', 'local')
 DB_PATH = os.path.join(os.path.dirname(__file__), '..', 'saarathi.db')
@@ -327,10 +330,209 @@ class LocalStore:
         self.conn.commit()
 
 
+def _from_decimal(obj):
+    if isinstance(obj, Decimal): return float(obj)
+    if isinstance(obj, dict): return {k: _from_decimal(v) for k, v in obj.items()}
+    if isinstance(obj, list): return [_from_decimal(i) for i in obj]
+    return obj
+
 class DynamoStore:
     """AWS DynamoDB backend. Set STORE_BACKEND=dynamo at deploy time."""
     def __init__(self):
-        raise NotImplementedError("Use STORE_BACKEND=dynamo only on AWS.")
+        self.region = os.environ.get('AWS_REGION', 'us-east-1')
+        self.prefix = os.environ.get('DYNAMO_TABLE_PREFIX', 'saarathi')
+        self.db = boto3.resource('dynamodb', region_name=self.region)
+        self.t_churn = self.db.Table(f'{self.prefix}-churn-scores')
+        self.t_cache = self.db.Table(f'{self.prefix}-llm-cache')
+        self.t_needs = self.db.Table(f'{self.prefix}-needs')
+        self.t_msgs  = self.db.Table(f'{self.prefix}-messages')
+        self.t_consent = self.db.Table(f'{self.prefix}-consent')
+        self.t_audit = self.db.Table(f'{self.prefix}-audit')
+        self.t_cost = self.db.Table(f'{self.prefix}-cost-events')
+        self.t_centers = self.db.Table(f'{self.prefix}-centers')
+        self.t_donor = self.db.Table(f'{self.prefix}-donor-profile')
+
+    def set_churn(self, user_id, p_churn, reasons):
+        self.t_churn.put_item(Item={
+            'user_id': user_id, 'p_churn': Decimal(str(p_churn)),
+            'reasons': json.dumps(reasons), 'updated_at': datetime.utcnow().isoformat()
+        })
+
+    def get_churn(self, user_id):
+        res = self.t_churn.get_item(Key={'user_id': user_id})
+        if 'Item' in res:
+            return float(res['Item'].get('p_churn', 0.5)), json.loads(res['Item'].get('reasons', '["no-score"]'))
+        return 0.5, ['no-score']
+
+    def cache_get(self, key):
+        res = self.t_cache.get_item(Key={'cache_key': key})
+        if 'Item' in res and 'value' in res['Item']:
+            return json.loads(res['Item']['value'])
+        return None
+
+    def cache_set(self, key, value):
+        self.t_cache.put_item(Item={
+            'cache_key': key, 'value': json.dumps(value),
+            'created_at': datetime.utcnow().isoformat(),
+            'ttl': int(datetime.utcnow().timestamp()) + 30*24*3600
+        })
+
+    def save_need(self, need: dict):
+        n = need.copy()
+        n['updated_at'] = datetime.utcnow().isoformat()
+        if 'created_at' not in n: n['created_at'] = n['updated_at']
+        if 'autonomy_mode' not in n: n['autonomy_mode'] = 'approve'
+        n['next_action'] = json.dumps(n.get('next_action'))
+        n['history'] = json.dumps(n.get('history', []))
+        n['tried_donors'] = json.dumps(n.get('tried_donors', []))
+        n = {k: v for k, v in n.items() if v is not None}
+        self.t_needs.put_item(Item=n)
+
+    def get_need(self, need_id):
+        res = self.t_needs.get_item(Key={'need_id': need_id})
+        return self._need_row(res['Item']) if 'Item' in res else None
+
+    def list_needs(self, state=None):
+        if state:
+            res = self.t_needs.scan(FilterExpression=Attr('state').eq(state))
+        else:
+            res = self.t_needs.scan()
+        items = res.get('Items', [])
+        items.sort(key=lambda x: x.get('created_at', ''), reverse=True)
+        return [self._need_row(i) for i in items]
+
+    def _need_row(self, row):
+        d = row.copy()
+        d['next_action'] = json.loads(d.get('next_action', 'null'))
+        d['history'] = json.loads(d.get('history', '[]'))
+        d['tried_donors'] = json.loads(d.get('tried_donors', '[]'))
+        return _from_decimal(d)
+
+    def save_message(self, msg: dict):
+        m = msg.copy()
+        if 'created_at' not in m: m['created_at'] = datetime.utcnow().isoformat()
+        m['channel'] = m.get('channel', 'sim')
+        m['slots'] = json.dumps(m.get('slots', {}))
+        m['llm_used'] = int(m.get('llm_used', 0))
+        m = {k: v for k, v in m.items() if v is not None}
+        self.t_msgs.put_item(Item=m)
+
+    def list_messages(self, need_id):
+        res = self.t_msgs.query(KeyConditionExpression=Key('need_id').eq(need_id))
+        items = res.get('Items', [])
+        items.sort(key=lambda x: x.get('created_at', ''))
+        result = []
+        for d in items:
+            d['slots'] = json.loads(d.get('slots', '{}'))
+            d['llm_used'] = bool(d.get('llm_used', 0))
+            result.append(_from_decimal(d))
+        return result
+
+    def get_consent(self, user_id):
+        res = self.t_consent.get_item(Key={'user_id': user_id})
+        return res['Item'].get('status', 'unknown') if 'Item' in res else 'unknown'
+
+    def set_consent(self, user_id, status):
+        now = datetime.utcnow().isoformat()
+        self.t_consent.put_item(Item={
+            'user_id': user_id, 'status': status, 'updated_at': now,
+            'opted_out_at': now if status == 'revoked' else None
+        })
+
+    def log_audit(self, actor, action, need_id=None, donor_id=None, reason=None, pii_accessed=False, cost_usd=0.0):
+        item = {
+            'actor': actor, 'ts': datetime.utcnow().isoformat(), 'action': action,
+            'pii_accessed': int(pii_accessed), 'cost_usd': Decimal(str(cost_usd))
+        }
+        if need_id: item['need_id'] = need_id
+        if donor_id: item['donor_id'] = donor_id
+        if reason: item['reason'] = reason
+        self.t_audit.put_item(Item=item)
+
+    def get_audit(self, need_id=None, limit=100):
+        if need_id:
+            res = self.t_audit.scan(FilterExpression=Attr('need_id').eq(need_id))
+        else:
+            res = self.t_audit.scan()
+        items = res.get('Items', [])
+        items.sort(key=lambda x: x.get('ts', ''), reverse=True)
+        return _from_decimal(items[:limit])
+
+    def log_cost(self, need_id, model_id, call_type, input_tokens, output_tokens, cost_usd):
+        item = {
+            'need_id': need_id or 'GLOBAL', 'ts': datetime.utcnow().isoformat(),
+            'model_id': model_id, 'call_type': call_type,
+            'input_tokens': input_tokens, 'output_tokens': output_tokens,
+            'cost_usd': Decimal(str(cost_usd))
+        }
+        self.t_cost.put_item(Item=item)
+
+    def get_cost_total(self):
+        res = self.t_cost.scan()
+        return sum(float(i.get('cost_usd', 0)) for i in res.get('Items', []))
+
+    def get_cost_events(self, limit=20):
+        res = self.t_cost.scan()
+        items = res.get('Items', [])
+        items.sort(key=lambda x: x.get('ts', ''), reverse=True)
+        return _from_decimal(items[:limit])
+
+    def get_llm_call_count(self):
+        return self.t_cost.scan(Select='COUNT').get('Count', 0)
+
+    def get_message_count(self):
+        return self.t_msgs.scan(Select='COUNT').get('Count', 0)
+
+    def get_llm_message_count(self):
+        res = self.t_msgs.scan(FilterExpression=Attr('llm_used').eq(1), Select='COUNT')
+        return res.get('Count', 0)
+
+    def save_center(self, center: dict):
+        c = center.copy()
+        c['blood_groups'] = json.dumps(c.get('blood_groups', []))
+        c['is_seeded'] = int(c.get('is_seeded', 1))
+        c['lat'] = Decimal(str(c['lat']))
+        c['lon'] = Decimal(str(c['lon']))
+        self.t_centers.put_item(Item=c)
+
+    def list_centers(self):
+        res = self.t_centers.scan()
+        items = []
+        for i in res.get('Items', []):
+            d = _from_decimal(i)
+            d['blood_groups'] = json.loads(d.get('blood_groups', '[]'))
+            items.append(d)
+        return items
+
+    def get_nearest_center(self, lat, lon, blood_group=None):
+        centers = self.list_centers()
+        if not centers: return None
+        from api.matching import _haversine
+        for c in centers:
+            c['_dist'] = _haversine(lat or 17.4, lon or 78.5, c['lat'], c['lon'])
+        return min(centers, key=lambda x: x['_dist'])
+
+    def upsert_donor_profile(self, donor_id: str, **kwargs):
+        now = datetime.utcnow().isoformat()
+        existing = self.get_donor_profile(donor_id) or {}
+        existing.update({k: v for k, v in kwargs.items() if v is not None})
+        existing['donor_id'] = donor_id
+        existing['updated_at'] = now
+        existing['total_donations'] = int(existing.get('total_donations', 0))
+        self.t_donor.put_item(Item=existing)
+
+    def get_donor_profile(self, donor_id: str) -> dict:
+        res = self.t_donor.get_item(Key={'donor_id': donor_id})
+        return _from_decimal(res['Item']) if 'Item' in res else {}
+
+    def list_donor_profiles(self) -> list:
+        res = self.t_donor.scan()
+        items = _from_decimal(res.get('Items', []))
+        items.sort(key=lambda x: x.get('updated_at', ''), reverse=True)
+        return items
+
+    def save_seeded(self, bridge_id, meta):
+        pass
 
 
 def get_store():

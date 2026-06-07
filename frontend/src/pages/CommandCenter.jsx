@@ -6,7 +6,7 @@ import { STATE_COLOR, STATE_PRIORITY, ACTIVE_STATES } from '../utils/constants';
 import Btn from '../components/ui/Btn';
 import StatChip from '../components/ui/StatChip';
 import Badge from '../components/ui/Badge';
-import { AlertCircle, CheckCircle2, XCircle, RefreshCw, X, Shield, Droplets, Search } from 'lucide-react';
+import { AlertCircle, CheckCircle2, XCircle, RefreshCw, X, Shield, Droplets, Search, Clock } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
 function NeedCard({ need, onAction, onRefresh }) {
@@ -19,8 +19,8 @@ function NeedCard({ need, onAction, onRefresh }) {
   const act = async (path, body) => {
     setBusy(true);
     try { 
-      await apiCall(`/needs/${need.need_id}${path}`, 'POST', body); 
-      onAction(); 
+      const res = await apiCall(`/needs/${need.need_id}${path}`, 'POST', body); 
+      onAction(res, path); 
     } catch (e) { 
       alert(e.message); 
     } finally { 
@@ -62,8 +62,8 @@ function NeedCard({ need, onAction, onRefresh }) {
       isTriage ? 'border-red-200 shadow-red-100' :
       isDone   ? 'border-green-100 bg-green-50/30'  :
       isFailed ? 'border-slate-100 bg-slate-50/50'   :
-                 'border-slate-100'
-    }`}>
+                  'border-slate-100'
+      }`}>
       {/* Card header */}
       <div className="px-5 pt-5 pb-4 border-b border-slate-50/50">
         <div className="flex items-start justify-between gap-3">
@@ -102,6 +102,16 @@ function NeedCard({ need, onAction, onRefresh }) {
             Assigned Donor: 
             <span className="font-mono text-[11px] bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md border border-slate-200/60">
               {need.current_donor_id.slice(0, 8)}…
+            </span>
+          </div>
+        )}
+
+        {need.responded_at && (
+          <div className="mt-2.5 flex items-center gap-2 text-xs font-medium text-slate-500">
+            <Clock className="w-3.5 h-3.5 text-emerald-500" />
+            Donor Responded: 
+            <span className="font-mono text-[11px] bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-md border border-emerald-200/60 font-bold">
+              {need.responded_at.slice(11, 16)} (UTC)
             </span>
           </div>
         )}
@@ -206,17 +216,139 @@ function NeedCard({ need, onAction, onRefresh }) {
 
 // ... (Rest of CommandCenter component containing TriageInbox, NeedsBoard, CostLedger)
 
+const LAYER_INFO = {
+  0: { name: 'Layer 0: Regular Expressions', tech: 'Deterministic RegEx engine', cost: '$0.00', color: 'border-slate-200 bg-slate-50 text-slate-700' },
+  1: { name: 'Layer 1: Local Machine Learning', tech: 'Scikit-Learn TF-IDF + LogReg', cost: '$0.00', color: 'border-blue-200 bg-blue-50/50 text-blue-800' },
+  2: { name: 'Layer 2: Structured Cloud LLM', tech: 'LangChain + AWS Bedrock Nova Micro', cost: '~$0.0001', color: 'border-purple-200 bg-purple-50/50 text-purple-800' },
+  3: { name: 'Layer 3: Conversational Q&A Agent', tech: 'LangGraph + Claude Haiku Concierge', cost: '~$0.0010', color: 'border-amber-200 bg-amber-50/50 text-amber-800' },
+};
+
 export default function CommandCenter() {
   const { simResult, stats, refetchStats, handleReset } = useOutletContext();
   const { data: needs, loading, error: needsError, refetch } = useFetch(`/api/needs`, 30000);
-  
-  const handleAction = () => { refetch(); refetchStats(); };
+  const [toast, setToast] = useState(null);
+  const [lastSeenReplyTs, setLastSeenReplyTs] = useState('');
+  const isFirstLoad = useRef(true);
 
-  // ... TriageInbox, NeedsBoard implementations similar to App.jsx but with updated UI
-  // (Full implementation will be generated in subsequent step)
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => {
+      setToast(null);
+    }, 8000);
+    return () => clearTimeout(timer);
+  }, [toast]);
+
+  useEffect(() => {
+    if (!needs || needs.length === 0) return;
+
+    let latestEvent = null;
+    let latestNeedId = null;
+
+    needs.forEach(n => {
+      const hist = n.history || [];
+      const replyEv = [...hist].reverse().find(ev => ev.to === 'REPLY_PARSED');
+      if (replyEv) {
+        if (!latestEvent || replyEv.ts > latestEvent.ts) {
+          latestEvent = replyEv;
+          latestNeedId = n.need_id;
+        }
+      }
+    });
+
+    if (latestEvent) {
+      if (isFirstLoad.current) {
+        setLastSeenReplyTs(latestEvent.ts);
+        isFirstLoad.current = false;
+      } else if (latestEvent.ts > lastSeenReplyTs) {
+        setLastSeenReplyTs(latestEvent.ts);
+        setToast({
+          intent: latestEvent.intent,
+          layer: latestEvent.layer !== undefined ? latestEvent.layer : 0,
+          llm_used: latestEvent.llm_used,
+          need_id: latestNeedId
+        });
+      }
+    } else {
+      isFirstLoad.current = false;
+    }
+  }, [needs, lastSeenReplyTs]);
+
+  const handleAction = () => {
+    refetch();
+    refetchStats();
+  };
 
   return (
     <div className="space-y-6">
+      {/* Cascading Route Toast / Pop-up */}
+      <AnimatePresence>
+        {toast && (
+          <motion.div
+            initial={{ opacity: 0, y: 50, scale: 0.95 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 20, scale: 0.95 }}
+            transition={{ type: 'spring', damping: 25, stiffness: 350 }}
+            className="fixed bottom-6 right-6 z-50 w-full max-w-sm bg-white/95 backdrop-blur-md border border-slate-200 shadow-2xl rounded-2xl p-5 overflow-hidden"
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-center gap-2">
+                <Shield className="w-5 h-5 text-indigo-600 animate-pulse" />
+                <h3 className="font-bold text-slate-900 text-sm">IMR Cascade Success</h3>
+              </div>
+              <button
+                onClick={() => setToast(null)}
+                className="text-slate-400 hover:text-slate-600 p-0.5 rounded-lg hover:bg-slate-100 transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="mt-3.5 space-y-3">
+              <div className="text-xs font-semibold text-slate-500">
+                Incoming message from donor <span className="font-mono text-[10px] bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded">{toast.need_id.slice(0, 8)}...</span> was classified:
+              </div>
+
+              <div className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-100 rounded-xl px-3.5 py-2.5">
+                <div>
+                  <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Detected Intent</div>
+                  <div className="text-sm font-extrabold text-slate-800">{toast.intent}</div>
+                </div>
+                <div className="text-right">
+                  <span className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase tracking-tight ${
+                    toast.intent === 'YES' ? 'bg-green-100 text-green-700' :
+                    toast.intent === 'NO' ? 'bg-red-100 text-red-700' :
+                    toast.intent === 'LATER' ? 'bg-amber-100 text-amber-700' :
+                    toast.intent === 'QUESTION' ? 'bg-blue-100 text-blue-700' :
+                    'bg-slate-100 text-slate-700'
+                  }`}>
+                    {toast.intent}
+                  </span>
+                </div>
+              </div>
+
+              {LAYER_INFO[toast.layer] && (
+                <div className={`border rounded-xl p-3.5 space-y-2 ${LAYER_INFO[toast.layer].color}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold tracking-tight">{LAYER_INFO[toast.layer].name}</span>
+                    <span className="font-mono text-[11px] font-black">{LAYER_INFO[toast.layer].cost}</span>
+                  </div>
+                  <div className="text-[11px] opacity-80 leading-normal font-medium">
+                    {LAYER_INFO[toast.layer].tech}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <motion.div 
+              initial={{ width: '100%' }}
+              animate={{ width: '0%' }}
+              transition={{ duration: 8, ease: 'linear' }}
+              className="absolute bottom-0 left-0 h-1 bg-indigo-600"
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Simulation Result Alert */}
       <AnimatePresence>
         {simResult && (

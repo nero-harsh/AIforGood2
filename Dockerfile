@@ -37,4 +37,4 @@ ENV STORE_BACKEND=local \
     CHANNEL_BACKEND=sim \
     PORT=8000
 
-CMD ["sh", "-c", "python -m ml.prescore 2>/dev/null; exec uvicorn api.main:app --host 0.0.0.0 --port $PORT"]
+CMD ["sh", "-c", "if [ \"$STORE_BACKEND\" != \"dynamo\" ]; then python -m ml.prescore 2>/dev/null; fi; exec uvicorn api.main:app --host 0.0.0.0 --port $PORT"]

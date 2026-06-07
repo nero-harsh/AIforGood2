@@ -10,11 +10,12 @@ RUN npm run build
 FROM python:3.11-slim
 WORKDIR /app
 
-# System deps (for scikit-learn native extensions)
-RUN apt-get update && apt-get install -y --no-install-recommends gcc && rm -rf /var/lib/apt/lists/*
-
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Install build dependencies, python packages, then purge build dependencies to remove bloat
+RUN apt-get update && apt-get install -y --no-install-recommends gcc \
+    && pip install --no-cache-dir -r requirements.txt \
+    && apt-get purge -y --auto-remove gcc \
+    && rm -rf /var/lib/apt/lists/*
 
 # App source
 COPY api/       ./api/
@@ -36,4 +37,4 @@ ENV STORE_BACKEND=local \
     CHANNEL_BACKEND=sim \
     PORT=8000
 
-CMD ["sh", "-c", "python -m ml.prescore 2>/dev/null; uvicorn api.main:app --host 0.0.0.0 --port $PORT"]
+CMD ["sh", "-c", "python -m ml.prescore 2>/dev/null; exec uvicorn api.main:app --host 0.0.0.0 --port $PORT"]

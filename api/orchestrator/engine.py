@@ -207,7 +207,9 @@ def _process_reply(need, payload, df, store, actions):
                  'intent': result.intent, 'llm_used': result.llm_used, 'layer': result.layer})
     need['state'] = State.REPLY_PARSED
     store.save_need(need)
-    return _handle_intent(need, result.intent, result.slots, df, store, actions)
+    
+    # We pass the full payload including raw 'text' to handle_intent so the agent gets the question text
+    return _handle_intent(need, result.intent, payload or {}, df, store, actions)
 
 
 def _handle_intent(need, intent, slots, df, store, actions):
@@ -245,7 +247,12 @@ def _handle_intent(need, intent, slots, df, store, actions):
         return State.AWAITING_APPROVAL, actions
 
     if intent == 'QUESTION':
-        return _triage(need, store, actions, 'donor_question')
+        from api.orchestrator.agent import handle_donor_question
+        # We need the raw text to pass to the agent. It's stored in the latest message.
+        msg_text = "I have a question."
+        if payload and isinstance(payload, dict) and 'text' in payload:
+            msg_text = payload['text']
+        return handle_donor_question(need, need.get('current_donor_id'), msg_text, store, actions)
 
     return _triage(need, store, actions, 'unclear_intent')
 

@@ -23,7 +23,7 @@ from api.forecast import forecast_all, bridge_health
 from api.matching import rank_donors
 from api.orchestrator.states import Trigger, STATE_LABELS
 from api.orchestrator.engine import advance
-from api.orchestrator.scheduler import create_due_needs
+from api.orchestrator.scheduler import create_due_needs, trigger_retention_nudges
 from api.ledger.cost import get_ledger
 
 # ── Startup state ─────────────────────────────────────────────────────────────
@@ -180,6 +180,7 @@ def raise_needs():
     from api.sim import seed_centers
     seed_centers(store)
     created = create_due_needs(df, store)
+    nudges = trigger_retention_nudges(df, store)
     return {'created': created, 'count': len(created)}
 
 
@@ -292,8 +293,48 @@ def set_autonomy(need_id: str, body: AutonomyBody):
 
 @app.get('/donor-profiles')
 def list_donor_profiles():
-    """All donors whose next_donation_date / defer info has been captured from chat."""
-    return _get_store().list_donor_profiles()
+    """All donors merged from the ML dataset and dynamic DB profile."""
+    df = _get_df()
+    store = _get_store()
+    
+    donors_df = df[df['role'].isin(['Bridge Donor', 'Emergency Donor'])]
+    dynamic_profiles = {p['donor_id']: p for p in store.list_donor_profiles()}
+    
+    results = []
+    for _, row in donors_df.iterrows():
+        uid = str(row.get('user_id', ''))
+        if not uid: continue
+        
+        dyn = dynamic_profiles.get(uid, {})
+        p_churn, _ = store.get_churn(uid)
+        
+        next_date = dyn.get('next_donation_date') or row.get('next_eligible_date_dt')
+        if hasattr(next_date, 'isoformat'):
+            next_date = next_date.isoformat()
+            
+        is_eligible = False
+        if next_date:
+            try:
+                if isinstance(next_date, str):
+                    nd = datetime.fromisoformat(next_date)
+                else:
+                    nd = next_date
+                is_eligible = nd <= datetime.utcnow()
+            except:
+                pass
+                
+        results.append({
+            'donor_id': uid,
+            'phone': f"Donor {uid[:6]}",  # Masked phone for demo
+            'blood_group': row.get('blood_group', 'Unknown'),
+            'p_churn': p_churn,
+            'is_eligible': is_eligible,
+            'last_donation_date': dyn.get('last_donation_date') or str(row.get('last_donation_date', '')),
+            'next_eligible_date': next_date,
+            'defer_reason': dyn.get('defer_reason'),
+            'total_donations': dyn.get('total_donations') or int(row.get('total_donations', 0)),
+        })
+    return results
 
 
 @app.get('/donor-profiles/{donor_id}')

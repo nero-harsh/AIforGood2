@@ -56,3 +56,48 @@ def create_due_needs(df, store) -> list[str]:
         created.append(need_id)
 
     return created
+
+
+def trigger_retention_nudges(df, store) -> int:
+    """
+    Scans the donor database for donors with high churn risk (p_churn > 0.6).
+    If they are exactly 21 days away from their next eligible date, 
+    we trigger a WhatsApp retention nudge to re-engage them.
+    Returns the number of nudges triggered.
+    """
+    today = datetime.utcnow()
+    target_date_max = today + timedelta(days=21)
+    target_date_min = today + timedelta(days=20)
+    
+    donor_rows = df[df['role'].isin(['Bridge Donor', 'Emergency Donor'])]
+    nudges_sent = 0
+
+    for _, row in donor_rows.iterrows():
+        uid = str(row['user_id'])
+        ned = row.get('next_eligible_date_dt')
+        
+        if ned is None or not isinstance(ned, datetime):
+            continue
+            
+        # Is the next eligible date exactly 21 days away?
+        if target_date_min <= ned <= target_date_max:
+            p_churn, _ = store.get_churn(uid)
+            if p_churn and p_churn > 0.6:
+                # Log the nudge
+                store.log_audit('system', 'RETENTION_NUDGE', donor_id=uid, reason='high_churn_21d_forecast')
+                
+                # Create a pseudo-message out to them (simulate WhatsApp template dispatch)
+                import uuid
+                store.save_message({
+                    'msg_id':        str(uuid.uuid4()),
+                    'need_id':       'retention-nudge',
+                    'donor_id':      uid,
+                    'direction':     'outbound',
+                    'raw_text':      f"Hi! You're eligible to donate again in 3 weeks. You have the power to save lives. Please consider registering for an upcoming drive.",
+                    'channel':       'sim',
+                    'created_at':    today.isoformat(),
+                })
+                nudges_sent += 1
+                
+    return nudges_sent
+
